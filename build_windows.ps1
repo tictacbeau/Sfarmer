@@ -18,6 +18,40 @@ function Write-Ok   { param($msg) Write-Host "    OK  $msg" -ForegroundColor Gre
 function Write-Warn { param($msg) Write-Host "    ..  $msg" -ForegroundColor Yellow }
 function Write-Fail { param($msg) Write-Host "`n    ERR $msg" -ForegroundColor Red; exit 1 }
 
+# ── 0. Locate repo folder (find reformat.py) ──────────────────────────────────
+Write-Step "Locating repo folder"
+
+$SearchRoots = @(
+    (Get-Location).Path,
+    "$env:USERPROFILE\Desktop",
+    "$env:USERPROFILE\Downloads",
+    "$env:USERPROFILE\Documents",
+    $env:USERPROFILE
+)
+
+$RepoDir = $null
+foreach ($Root in $SearchRoots) {
+    if (Test-Path "$Root\reformat.py") { $RepoDir = $Root; break }
+    # one level deep
+    Get-ChildItem -Path $Root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        if (-not $RepoDir -and (Test-Path "$($_.FullName)\reformat.py")) {
+            $RepoDir = $_.FullName
+        }
+    }
+    if ($RepoDir) { break }
+}
+
+if (-not $RepoDir) {
+    Write-Warn "Could not find reformat.py automatically."
+    $RepoDir = Read-Host "  Enter the full path to the Sfarmer repo folder"
+    if (-not (Test-Path "$RepoDir\reformat.py")) {
+        Write-Fail "reformat.py not found at: $RepoDir"
+    }
+}
+
+Set-Location $RepoDir
+Write-Ok "Working in: $RepoDir"
+
 # ── 1. Python ─────────────────────────────────────────────────────────────────
 Write-Step "Checking Python"
 try {
