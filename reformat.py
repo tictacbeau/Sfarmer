@@ -423,13 +423,32 @@ def invoice_box_height(inv: Invoice, col_w: float) -> float:
 def render_header(page: fitz.Page, lines: List[str], payment_total: float) -> float:
     """
     Draw compact header text block.  Returns the y coordinate just below the block.
+    Always renders "State Farm" as a prominent branded first line.
     """
     x0 = MARGIN_H
     x1 = PAGE_W - MARGIN_H
     y  = MARGIN_V
 
-    for i, line in enumerate(lines):
-        sz   = HEADER_FONT_SIZE if i == 0 else HEADER_FONT_SIZE - 1
+    # ── "State Farm" brand line (always present) ──────────────────────────
+    SF_SIZE = 11.0
+    sf_lh   = SF_SIZE * 1.48
+    sf_pad = max(HEADER_LINE_PAD, SF_SIZE * 0.22)   # enough for descender at this size
+    page.insert_textbox(
+        fitz.Rect(x0, y, x1 * 0.55, y + sf_lh + sf_pad),
+        "State Farm",
+        fontname="hebo",          # Helvetica Bold
+        fontsize=SF_SIZE,
+        color=(0.75, 0.0, 0.0),   # State Farm red
+        align=fitz.TEXT_ALIGN_LEFT,
+    )
+    y += sf_lh
+
+    # ── Remaining header lines (Payment Details, remittance info, etc.) ───
+    for line in lines:
+        # Skip "State Farm" if OCR happened to capture it cleanly
+        if re.match(r"state\s+farm", line, re.I):
+            continue
+        sz   = HEADER_FONT_SIZE
         lh   = sz * 1.48
         rect = fitz.Rect(x0, y, x1, y + lh + HEADER_LINE_PAD)
         page.insert_textbox(
@@ -440,24 +459,22 @@ def render_header(page: fitz.Page, lines: List[str], payment_total: float) -> fl
         )
         y += lh
 
-    # Payment total (right-aligned on the same header band)
+    # ── Payment total (right-aligned, on the "State Farm" baseline) ───────
     if payment_total > 0:
         total_text = f"Payment Total: ${payment_total:,.2f}"
-        tot_w = fitz.get_text_length(total_text, fontname=FONT,
-                                     fontsize=HEADER_FONT_SIZE)
         page.insert_textbox(
-            fitz.Rect(x1 - tot_w - 2, MARGIN_V,
-                      x1, MARGIN_V + HEADER_LINE_H + HEADER_LINE_PAD),
+            fitz.Rect(x1 * 0.58, MARGIN_V,
+                      x1, MARGIN_V + sf_lh + sf_pad),
             total_text,
-            fontname=FONT, fontsize=HEADER_FONT_SIZE,
+            fontname="hebo", fontsize=SF_SIZE,
             color=(0.0, 0.35, 0.0),
-            align=fitz.TEXT_ALIGN_LEFT,
+            align=fitz.TEXT_ALIGN_RIGHT,
         )
 
     y += HEADER_LINE_PAD + 3
     # Separator rule
     page.draw_line(fitz.Point(x0, y), fitz.Point(x1, y),
-                   color=HDR_RULE, width=0.6)
+                   color=HDR_RULE, width=0.8)
     y += HEADER_BOTTOM_GAP
     return y
 
