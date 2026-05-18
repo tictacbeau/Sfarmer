@@ -2,12 +2,13 @@
 """
 State Farm Remittance PDF Reformatter
 
-Reformats State Farm EFT remittance PDFs into a compact 3-column portrait layout.
+Reformats State Farm EFT remittance PDFs into a compact multi-column portrait layout.
+Header is rebuilt as compact text. Column count auto-fits to content width.
 Multiple input PDFs are sorted by payment total (descending) and combined.
 
 Usage:
     python3 reformat.py input1.pdf [input2.pdf ...] -o output.pdf
-    python3 reformat.py -d /folder/of/pdfs -o output.pdf
+    python3 reformat.py -d /folder/of/pdfs -o output.pdf [-c COLS]
 
 Requires: pymupdf, pytesseract, pillow, tesseract-ocr (system)
 """
@@ -15,16 +16,30 @@ Requires: pymupdf, pytesseract, pillow, tesseract-ocr (system)
 import fitz
 import re
 import sys
+import os
 import io
-import math
 import argparse
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
+# ── Bundled-binary support (PyInstaller --onefile) ────────────────────────────
+# When frozen, sys._MEIPASS points to the temp extraction dir.
+# We ship the tesseract binary + tessdata inside a "tesseract/" sub-folder.
+if getattr(sys, "frozen", False):
+    _bundle = sys._MEIPASS
+    _tess_bin = os.path.join(_bundle, "tesseract", "tesseract")
+    _tess_data = os.path.join(_bundle, "tesseract", "tessdata")
+    if os.path.isfile(_tess_bin):
+        os.environ["TESSDATA_PREFIX"] = _tess_data
+        os.environ["PATH"] = os.path.join(_bundle, "tesseract") + os.pathsep + os.environ.get("PATH", "")
+
 try:
     import pytesseract
     from PIL import Image
+    # Point pytesseract at the bundled binary when frozen
+    if getattr(sys, "frozen", False) and os.path.isfile(_tess_bin):
+        pytesseract.pytesseract.tesseract_cmd = _tess_bin
     _HAVE_OCR = True
 except ImportError:
     _HAVE_OCR = False
@@ -33,29 +48,34 @@ except ImportError:
 # ── Page geometry ─────────────────────────────────────────────────────────────
 PAGE_W   = 612.0
 PAGE_H   = 792.0
-MARGIN_H = 22.0
-MARGIN_V = 16.0
+MARGIN_H = 18.0
+MARGIN_V = 14.0
 
-NUM_COLS = 3
-COL_GAP  = 6.0
-COL_W    = (PAGE_W - 2 * MARGIN_H - (NUM_COLS - 1) * COL_GAP) / NUM_COLS
-
+COL_GAP  = 5.0
 BOX_GAP  = 4.0
 BOX_PAD  = 4.0
 
-FONT      = "helv"
-FONT_SIZE = 7.5
-# LINE_H: per-line height advance (baseline-to-baseline) — measured empirically at 11.1pt.
-# tb_h for a textbox: n * LINE_H + LINE_PAD ensures the descender of the last line fits.
-LINE_H    = FONT_SIZE * 1.48   # ≈ 11.1 pt  (baseline-to-baseline advance)
-LINE_PAD  = 2.0                # extra pts added to each textbox height for descender
+# MIN_COL_INNER: minimum inner content width per column (allows wrapping on long names)
+MIN_COL_INNER = 105.0
+
+FONT       = "helv"
+FONT_SIZE  = 7.5
+
+# Empirically measured line spacing for Helvetica 7.5pt in PyMuPDF (baseline-to-baseline)
+LINE_H     = FONT_SIZE * 1.48   # ≈ 11.1 pt
+LINE_PAD   = 2.0                # extra pt so the descender of the last line fits in its rect
+
+HEADER_FONT_SIZE  = 8.5
+HEADER_LINE_H     = HEADER_FONT_SIZE * 1.48
+HEADER_LINE_PAD   = 2.0
+HEADER_BOTTOM_GAP = 6.0   # space between header block and first invoice row
 
 BOX_BG     = (0.96, 0.96, 0.98)
 BOX_BORDER = (0.58, 0.58, 0.72)
 BORDER_W   = 0.4
-HEADER_GAP = 8.0
+HDR_RULE   = (0.50, 0.50, 0.65)   # colour of the separator rule under the header
 
-OCR_SCALE  = 2.0   # render multiplier for OCR quality
+OCR_SCALE  = 2.0
 OCR_CONFIG = "--psm 6"
 
 
@@ -79,7 +99,6 @@ FIELD_ORDER = [
     "contact_name", "contact_phone", "submitted", "adjusted", "paid", "comment",
 ]
 
-# (normalised source label, field name) — longest first to avoid prefix clashes
 SOURCE_LABELS: List[Tuple[str, str]] = [
     ("billing reference number:", "billing_ref"),
     ("invoice date:",             "invoice_date"),
@@ -114,94 +133,60 @@ class Invoice:
 class SourceDoc:
     path:          str           = ""
     payment_total: float         = 0.0
-    header_png:    bytes         = b""
-    header_h_out:  float         = 0.0
+    header_lines:  List[str]     = field(default_factory=list)
     invoices:      List[Invoice] = field(default_factory=list)
 
 
 # ── OCR extraction ────────────────────────────────────────────────────────────
 
-def _page_to_pil(page: fitz.Page, scale: float = OCR_SCALE) -> Image.Image:
+def _page_to_pil(page: fitz.Page, scale: float = OCR_SCALE) -> "Image.Image":
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
     return Image.open(io.BytesIO(pix.tobytes("png")))
 
 
-def _ocr_page_lines_and_header_y(page: fitz.Page) -> Tuple[List[str], Optional[float]]:
-    """
-    OCR one page. Returns (text_lines, header_clip_y_in_pdf_pts).
-    header_clip_y_in_pdf_pts is None if no invoice boundary is found on this page.
-    """
-    img = _page_to_pil(page)
-    data = pytesseract.image_to_data(
-        img, output_type=pytesseract.Output.DICT, config=OCR_CONFIG
-    )
-
-    # Locate first "Billing" to find where the header ends
-    header_clip_y: Optional[float] = None
-    for i, word in enumerate(data["text"]):
-        if word.strip().lower() == "billing":
-            # pixel y → pdf pts (account for render scale)
-            px_top = data["top"][i]
-            header_clip_y = (px_top / OCR_SCALE) - 4
-            break
-
-    # Plain text in reading order
+def _ocr_page_lines(page: fitz.Page) -> List[str]:
+    img  = _page_to_pil(page)
     text = pytesseract.image_to_string(img, config=OCR_CONFIG)
-    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
-    return lines, header_clip_y
-
-
-def _extract_header_png(page: fitz.Page, clip_y: float) -> Tuple[bytes, float]:
-    """Render header region and return (png_bytes, output_height_pts)."""
-    clip_y = max(clip_y, 10.0)
-    clip   = fitz.Rect(0, 0, page.rect.width, clip_y)
-    mat    = fitz.Matrix(OCR_SCALE, OCR_SCALE)
-    pix    = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
-    png    = pix.tobytes("png")
-    out_w  = PAGE_W - 2 * MARGIN_H
-    out_h  = clip_y * (out_w / page.rect.width)
-    return png, out_h
+    return [ln.strip() for ln in text.split("\n") if ln.strip()]
 
 
 # ── Line normalisation ────────────────────────────────────────────────────────
 #
-# The PDF is rendered from a two-column web layout via "Print to PDF".
-# Tesseract reads across columns, producing OCR artefacts like:
-#   "Billing Reference 4729059F"  + "Number:"
-#   "Contact phone 8442928615"    + "number:"
-#   "Submitted $720"              + "amount:"
-#   "Payment"                     + "Total: $22580"
+# "Print to PDF" from a two-column web form produces artefacts where
+# Tesseract reads the label and value across the two columns:
 #
-# Normalisation collapses these back into canonical "Label: value" strings.
+#   "Billing Reference 4729059F"  +  "Number:"
+#   "Contact phone 8442928615"    +  "number:"
+#   "Submitted $720"              +  "amount:"
+#   "Payment"                     +  "Total: $22580"
+#
+# Collapse each pair back into a single canonical "Label: value" line.
 
 _TWO_PART = [
-    # (first-part-prefix, second-part, merged label)
     (re.compile(r"^Billing\s+Reference\s+(.*)", re.I),
-     re.compile(r"^Number\s*:?$", re.I),
+     re.compile(r"^Number\s*:?$",               re.I),
      "Billing Reference Number:"),
 
-    (re.compile(r"^Contact\s+[Pp]hone\s+(.*)", re.I),
-     re.compile(r"^number\s*:?$", re.I),
+    (re.compile(r"^Contact\s+[Pp]hone\s+(.*)",  re.I),
+     re.compile(r"^number\s*:?$",               re.I),
      "Contact phone number:"),
 
-    (re.compile(r"^Submitted\s+(.*)", re.I),
-     re.compile(r"^amount\s*:?$", re.I),
+    (re.compile(r"^Submitted\s+(.*)",            re.I),
+     re.compile(r"^amount\s*:?$",               re.I),
      "Submitted amount:"),
 
-    (re.compile(r"^Payment$", re.I),
-     re.compile(r"^Total\s*:", re.I),
-     None),   # None → just join the two lines with a space
+    (re.compile(r"^Payment$",                    re.I),
+     re.compile(r"^Total\s*:",                   re.I),
+     None),   # None → join with a space
 ]
 
 
 def _normalise_lines(raw: List[str]) -> List[str]:
-    """Collapse two-column OCR artefacts into single canonical lines."""
     out: List[str] = []
     i = 0
     while i < len(raw):
         line = raw[i]
         merged = False
-
         if i + 1 < len(raw):
             nxt = raw[i + 1]
             for first_re, second_re, merged_label in _TWO_PART:
@@ -209,39 +194,67 @@ def _normalise_lines(raw: List[str]) -> List[str]:
                 m2 = second_re.match(nxt)
                 if m1 and m2:
                     if merged_label is None:
-                        # e.g. "Payment" + "Total: $22580" → "Payment Total: $22580"
                         out.append(line + " " + nxt)
                     else:
                         val = m1.group(1).strip()
-                        if val:
-                            out.append(f"{merged_label} {val}")
-                        else:
-                            out.append(merged_label)
+                        out.append(f"{merged_label} {val}" if val else merged_label)
                     i += 2
                     merged = True
                     break
-
         if not merged:
             out.append(line)
             i += 1
+    return out
 
+
+# ── Header line cleaning ──────────────────────────────────────────────────────
+
+def _clean_header_lines(raw_header: List[str]) -> List[str]:
+    """Filter OCR garbage from the header section and return meaningful lines."""
+    out = []
+    skip_next_if = re.compile(r"^number\s*:?$", re.I)   # dangling "number:" label
+    for line in raw_header:
+        # Skip very short or symbol-only lines
+        alphanum = re.sub(r"\s", "", line)
+        if len(alphanum) < 3:
+            continue
+        if not re.search(r"[A-Za-z0-9]", line):
+            continue
+        # Skip obvious logo-OCR garbage (e.g. "Asta )", "|", etc.)
+        if re.match(r"^[^A-Za-z0-9]*$", line):
+            continue
+        if re.match(r"^\W{0,3}[A-Z][a-z]{1,3}[^a-zA-Z]", line) and len(line) < 8:
+            continue
+        # Skip dangling "number:" in header (already collapsed in body)
+        if skip_next_if.match(line):
+            continue
+        # Strip leading digit/garbage prefix (e.g. "7 Not Archived" → "Not Archived")
+        line = re.sub(r"^[\d\W]+(?=[A-Z])", "", line).strip()
+        if line:
+            out.append(line)
     return out
 
 
 # ── Invoice parsing ───────────────────────────────────────────────────────────
 
+def _split_header_and_body(lines: List[str]) -> Tuple[List[str], List[str]]:
+    """Split normalised lines into (header_lines, body_lines)."""
+    for i, line in enumerate(lines):
+        if re.match(r"billing\s+reference\s+number\s*:", line, re.I):
+            return lines[:i], lines[i:]
+    return lines, []
+
+
 def _parse_invoices(lines: List[str]) -> Tuple[List[Invoice], float]:
-    """Parse normalised text lines into (invoices, payment_total)."""
+    """Parse body lines into (invoices, payment_total)."""
     invoices: List[Invoice] = []
     payment_total = 0.0
     current: Optional[Invoice] = None
     cur_field: Optional[str]   = None
-    in_body = False
 
     for line in lines:
         lo = line.lower()
 
-        # ── End delimiter ──────────────────────────────────────────────────
         m = re.match(r"payment\s+total\s*:\s*\$?([\d,]+\.?\d*)", lo)
         if m:
             payment_total = float(m.group(1).replace(",", ""))
@@ -250,24 +263,21 @@ def _parse_invoices(lines: List[str]) -> Tuple[List[Invoice], float]:
                 current = None
             break
 
-        # ── New invoice (Billing Reference Number: [value]) ────────────────
         m = re.match(r"billing\s+reference\s+number\s*:\s*(.*)", lo)
         if m:
             if current:
                 invoices.append(current)
             current   = Invoice()
             cur_field = "billing_ref"
-            in_body   = True
-            val = line[m.start(1):].strip()   # preserve original case for value
+            val = line[m.start(1):].strip()
             if val:
                 current.billing_ref = val
                 cur_field = None
             continue
 
-        if not in_body or current is None:
+        if current is None:
             continue
 
-        # ── Match other field labels ────────────────────────────────────────
         matched = False
         for label_lo, field_name in SOURCE_LABELS:
             if field_name == "billing_ref":
@@ -287,7 +297,6 @@ def _parse_invoices(lines: List[str]) -> Tuple[List[Invoice], float]:
         if matched:
             continue
 
-        # ── Value continuation ─────────────────────────────────────────────
         if cur_field:
             old = getattr(current, cur_field, "")
             setattr(current, cur_field, (old + " " + line).strip() if old else line)
@@ -301,7 +310,6 @@ def _parse_invoices(lines: List[str]) -> Tuple[List[Invoice], float]:
 # ── Document loading ──────────────────────────────────────────────────────────
 
 def _get_lines_fitz(fdoc: fitz.Document) -> List[str]:
-    """Native text extraction for PDFs that have real text objects."""
     lines = []
     for page in fdoc:
         for ln in page.get_text("text").split("\n"):
@@ -312,7 +320,6 @@ def _get_lines_fitz(fdoc: fitz.Document) -> List[str]:
 
 
 def load_source_doc(pdf_path: str) -> Optional[SourceDoc]:
-    """Open one source PDF, extract text (OCR if needed), return SourceDoc."""
     try:
         fdoc = fitz.open(pdf_path)
     except Exception as exc:
@@ -321,58 +328,70 @@ def load_source_doc(pdf_path: str) -> Optional[SourceDoc]:
 
     doc = SourceDoc(path=pdf_path)
 
-    # ── Try native text extraction first ──────────────────────────────────
-    native_lines = _get_lines_fitz(fdoc)
-
-    if native_lines:
-        # PDF has real text — use fitz for text, pixmap for header clip
-        all_lines = native_lines
-        # Find header boundary via search
-        pg0      = fdoc[0]
-        hits     = pg0.search_for("Billing Reference Number:")
-        clip_y   = (min(r.y0 for r in hits) - 4) if hits else pg0.rect.height * 0.28
-        try:
-            doc.header_png, doc.header_h_out = _extract_header_png(pg0, clip_y)
-        except Exception as exc:
-            print(f"  Warning: header extraction failed ({exc})", file=sys.stderr)
-
+    native = _get_lines_fitz(fdoc)
+    if native:
+        all_lines = native
     else:
-        # Vector-path PDF — use OCR ─────────────────────────────────────────
         if not _HAVE_OCR:
             print("  Error: OCR required but pytesseract/Pillow not installed.",
                   file=sys.stderr)
             fdoc.close()
             return None
+        raw: List[str] = []
+        for page in fdoc:
+            raw.extend(_ocr_page_lines(page))
+        all_lines = _normalise_lines(raw)
 
-        all_raw_lines: List[str] = []
-        header_clip_y: Optional[float] = None
-
-        for pnum, page in enumerate(fdoc):
-            pg_lines, pg_clip_y = _ocr_page_lines_and_header_y(page)
-            all_raw_lines.extend(pg_lines)
-            if header_clip_y is None and pg_clip_y is not None:
-                header_clip_y = pg_clip_y
-
-        # Extract header from page 0
-        if header_clip_y is not None:
-            try:
-                doc.header_png, doc.header_h_out = _extract_header_png(
-                    fdoc[0], header_clip_y
-                )
-            except Exception as exc:
-                print(f"  Warning: header extraction failed ({exc})", file=sys.stderr)
-
-        all_lines = _normalise_lines(all_raw_lines)
-
-    doc.invoices, doc.payment_total = _parse_invoices(all_lines)
     fdoc.close()
+
+    hdr_raw, body = _split_header_and_body(all_lines)
+    doc.header_lines = _clean_header_lines(hdr_raw)
+    doc.invoices, doc.payment_total = _parse_invoices(body)
     return doc
+
+
+# ── Column geometry ───────────────────────────────────────────────────────────
+
+def _natural_line_width(text: str) -> float:
+    """Width of text rendered as a single unwrapped line."""
+    return fitz.get_text_length(text, fontname=FONT, fontsize=FONT_SIZE)
+
+
+def compute_col_geometry(
+    all_invoices: List[Invoice],
+    forced_cols: Optional[int] = None,
+) -> Tuple[int, float]:
+    """
+    Return (num_cols, col_w) that best fit the content.
+    forced_cols overrides auto-calculation when provided.
+    """
+    avail = PAGE_W - 2 * MARGIN_H
+
+    if forced_cols:
+        col_w = (avail - (forced_cols - 1) * COL_GAP) / forced_cols
+        return forced_cols, col_w
+
+    # Measure the widest single line across all invoices
+    max_natural = MIN_COL_INNER
+    for inv in all_invoices:
+        for fn in FIELD_ORDER:
+            val = getattr(inv, fn, "")
+            if val:
+                w = _natural_line_width(f"{OUTPUT_LABELS[fn]} {val}")
+                if w > max_natural:
+                    max_natural = w
+
+    # Minimum box width = content + padding; aim for content to fill ~90% of box
+    min_box_w = max_natural + 2 * BOX_PAD
+    # How many such columns fit?
+    num_cols = max(1, int((avail + COL_GAP) / (min_box_w + COL_GAP)))
+    col_w    = (avail - (num_cols - 1) * COL_GAP) / num_cols
+    return num_cols, col_w
 
 
 # ── Height estimation ─────────────────────────────────────────────────────────
 
 def _wrap_line_count(text: str, max_w: float) -> int:
-    """Count lines needed when text is word-wrapped to max_w pts."""
     if not text:
         return 0
     sp_w  = fitz.get_text_length(" ", fontname=FONT, fontsize=FONT_SIZE)
@@ -389,46 +408,84 @@ def _wrap_line_count(text: str, max_w: float) -> int:
     return lines
 
 
-def invoice_box_height(inv: Invoice) -> float:
-    inner_w = COL_W - 2 * BOX_PAD
+def invoice_box_height(inv: Invoice, col_w: float) -> float:
+    inner_w = col_w - 2 * BOX_PAD
     total   = 0
     for fn in FIELD_ORDER:
         val = getattr(inv, fn, "")
-        if not val:
-            continue
-        total += _wrap_line_count(f"{OUTPUT_LABELS[fn]} {val}", inner_w)
+        if val:
+            total += _wrap_line_count(f"{OUTPUT_LABELS[fn]} {val}", inner_w)
     return (total * LINE_H + LINE_PAD + 2 * BOX_PAD) if total > 0 else 0.0
 
 
-# ── Box rendering ─────────────────────────────────────────────────────────────
+# ── Rendering ─────────────────────────────────────────────────────────────────
 
-def render_invoice(page: fitz.Page, inv: Invoice, rect: fitz.Rect) -> None:
+def render_header(page: fitz.Page, lines: List[str], payment_total: float) -> float:
+    """
+    Draw compact header text block.  Returns the y coordinate just below the block.
+    """
+    x0 = MARGIN_H
+    x1 = PAGE_W - MARGIN_H
+    y  = MARGIN_V
+
+    for i, line in enumerate(lines):
+        sz   = HEADER_FONT_SIZE if i == 0 else HEADER_FONT_SIZE - 1
+        lh   = sz * 1.48
+        rect = fitz.Rect(x0, y, x1, y + lh + HEADER_LINE_PAD)
+        page.insert_textbox(
+            rect, line,
+            fontname=FONT, fontsize=sz,
+            color=(0.1, 0.1, 0.3),
+            align=fitz.TEXT_ALIGN_LEFT,
+        )
+        y += lh
+
+    # Payment total (right-aligned on the same header band)
+    if payment_total > 0:
+        total_text = f"Payment Total: ${payment_total:,.2f}"
+        tot_w = fitz.get_text_length(total_text, fontname=FONT,
+                                     fontsize=HEADER_FONT_SIZE)
+        page.insert_textbox(
+            fitz.Rect(x1 - tot_w - 2, MARGIN_V,
+                      x1, MARGIN_V + HEADER_LINE_H + HEADER_LINE_PAD),
+            total_text,
+            fontname=FONT, fontsize=HEADER_FONT_SIZE,
+            color=(0.0, 0.35, 0.0),
+            align=fitz.TEXT_ALIGN_LEFT,
+        )
+
+    y += HEADER_LINE_PAD + 3
+    # Separator rule
+    page.draw_line(fitz.Point(x0, y), fitz.Point(x1, y),
+                   color=HDR_RULE, width=0.6)
+    y += HEADER_BOTTOM_GAP
+    return y
+
+
+def render_invoice(page: fitz.Page, inv: Invoice,
+                   rect: fitz.Rect, col_w: float) -> None:
     """Draw one invoice box inside rect."""
     page.draw_rect(rect, color=BOX_BORDER, fill=BOX_BG, width=BORDER_W)
 
-    x0     = rect.x0 + BOX_PAD
-    x1     = rect.x1 - BOX_PAD
-    iw     = x1 - x0
-    y      = rect.y0 + BOX_PAD
-    y_max  = rect.y1 - BOX_PAD
+    x0    = rect.x0 + BOX_PAD
+    x1    = rect.x1 - BOX_PAD
+    iw    = x1 - x0
+    y     = rect.y0 + BOX_PAD
+    y_max = rect.y1 - BOX_PAD
 
     for fn in FIELD_ORDER:
         val = getattr(inv, fn, "")
         if not val:
             continue
-
         text    = f"{OUTPUT_LABELS[fn]} {val}"
         n_lines = _wrap_line_count(text, iw)
         tb_h    = n_lines * LINE_H + LINE_PAD
-
         if y + tb_h > y_max + LINE_PAD:
-            break   # safety: don't draw outside box
-
+            break
         page.insert_textbox(
             fitz.Rect(x0, y, x1, y + tb_h),
             text,
-            fontname=FONT,
-            fontsize=FONT_SIZE,
+            fontname=FONT, fontsize=FONT_SIZE,
             color=(0.0, 0.0, 0.0),
             align=fitz.TEXT_ALIGN_LEFT,
         )
@@ -437,63 +494,62 @@ def render_invoice(page: fitz.Page, inv: Invoice, rect: fitz.Rect) -> None:
 
 # ── Output builder ────────────────────────────────────────────────────────────
 
-def build_output(docs: List[SourceDoc], out_path: str) -> None:
+def build_output(docs: List[SourceDoc], out_path: str,
+                 forced_cols: Optional[int] = None) -> None:
+    all_invoices = [inv for doc in docs for inv in doc.invoices]
+    num_cols, col_w = compute_col_geometry(all_invoices, forced_cols)
+
+    avail_w = PAGE_W - 2 * MARGIN_H
+    col_x   = [MARGIN_H + i * (col_w + COL_GAP) for i in range(num_cols)]
+
     out = fitz.open()
 
     for doc in docs:
-        page    = out.new_page(width=PAGE_W, height=PAGE_H)
-        hdr_h   = 0.0
+        page = out.new_page(width=PAGE_W, height=PAGE_H)
 
-        if doc.header_png:
-            hdr_h    = doc.header_h_out
-            hdr_rect = fitz.Rect(MARGIN_H, MARGIN_V,
-                                 PAGE_W - MARGIN_H, MARGIN_V + hdr_h)
-            page.insert_image(hdr_rect, stream=doc.header_png)
-
-        body_top    = MARGIN_V + hdr_h + HEADER_GAP
+        body_top = render_header(page, doc.header_lines, doc.payment_total)
         body_bottom = PAGE_H - MARGIN_V
-        col_x       = [MARGIN_H + i * (COL_W + COL_GAP) for i in range(NUM_COLS)]
-        col_y       = [body_top] * NUM_COLS
-        cur_col     = 0
         cur_page    = page
+        y = body_top
 
-        for inv in doc.invoices:
-            h = invoice_box_height(inv)
-            if h <= 0:
+        # ── Row-major fill: group invoices into rows of num_cols ──────────
+        rows = [doc.invoices[i:i + num_cols]
+                for i in range(0, len(doc.invoices), num_cols)]
+
+        for row in rows:
+            row_h = max(invoice_box_height(inv, col_w) for inv in row)
+            if row_h <= 0:
                 continue
 
-            # Advance column / new page until space is found
-            safety = 0
-            while col_y[cur_col] + h > body_bottom:
-                cur_col += 1
-                safety  += 1
-                if cur_col >= NUM_COLS:
-                    cur_page    = out.new_page(width=PAGE_W, height=PAGE_H)
-                    col_y       = [MARGIN_V] * NUM_COLS
-                    body_bottom = PAGE_H - MARGIN_V
-                    cur_col     = 0
-                if safety > NUM_COLS + 1:
-                    break   # invoice taller than page — force place
+            # New page if this row doesn't fit
+            if y + row_h > body_bottom:
+                cur_page = out.new_page(width=PAGE_W, height=PAGE_H)
+                y        = MARGIN_V
+                body_bottom = PAGE_H - MARGIN_V
 
-            cx = col_x[cur_col]
-            cy = col_y[cur_col]
-            render_invoice(cur_page, inv, fitz.Rect(cx, cy, cx + COL_W, cy + h))
-            col_y[cur_col] += h + BOX_GAP
+            for col_idx, inv in enumerate(row):
+                cx = col_x[col_idx]
+                render_invoice(cur_page, inv,
+                               fitz.Rect(cx, y, cx + col_w, y + row_h),
+                               col_w)
+            y += row_h + BOX_GAP
 
     out.save(out_path, garbage=4, deflate=True)
     out.close()
-    print(f"Saved → {out_path}")
+    print(f"Saved → {out_path}  ({num_cols} columns, col_w={col_w:.1f}pt)")
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Reformat State Farm remittance PDFs into compact 3-column layout"
+        description="Reformat State Farm remittance PDFs into compact multi-column layout"
     )
     ap.add_argument("inputs", nargs="*", help="Input PDF file(s)")
     ap.add_argument("-d", "--dir",    help="Directory of input PDFs")
     ap.add_argument("-o", "--output", required=True, help="Output PDF path")
+    ap.add_argument("-c", "--cols",   type=int, default=None,
+                    help="Force number of columns (default: auto)")
     args = ap.parse_args()
 
     paths: List[Path] = []
@@ -528,7 +584,7 @@ def main() -> None:
     docs.sort(key=lambda d: d.payment_total, reverse=True)
 
     print(f"\nBuilding output PDF → {args.output}")
-    build_output(docs, args.output)
+    build_output(docs, args.output, args.cols)
 
 
 if __name__ == "__main__":
